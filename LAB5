@@ -1,0 +1,339 @@
+import os
+import json
+import time
+import boto3
+import sagemaker
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import (
+    roc_auc_score,
+    accuracy_score,
+    classification_report,
+    confusion_matrix
+)
+
+from sagemaker import image_uris
+from sagemaker.estimator import Estimator
+from sagemaker.inputs import TrainingInput
+from sagemaker.tuner import (
+    HyperparameterTuner,
+    IntegerParameter,
+    ContinuousParameter
+)
+
+print("Libraries imported successfully")
+print("SageMaker SDK version:", sagemaker.__version__)
+session = sagemaker.Session()
+aws_region = boto3.Session().region_name
+role = sagemaker.get_execution_role()
+bucket = session.default_bucket()
+
+prefix = "hyperparameter-tuning/churn-classification"
+
+print("AWS Region:", aws_region)
+print("Execution role:", role)
+print("S3 bucket:", bucket)
+DATA_PATH = "churn.csv"
+TARGET_COLUMN = "Churn"
+
+df = pd.read_csv(DATA_PATH)
+
+print("Dataset shape:", df.shape)
+display(df.head())
+print("\\nColumn types:")
+display(df.dtypes)
+print("\\nMissing values:")
+display(df.isna().sum().sort_values(ascending=False).head(20))
+print("\\nTarget distribution:")
+display(df[TARGET_COLUMN].value_counts(dropna=False))
+# Remove rows where the target is missing
+df = df.dropna(subset=[TARGET_COLUMN]).copy()
+
+X = df.drop(columns=[TARGET_COLUMN]).copy()
+y_raw = df[TARGET_COLUMN].copy()
+
+# Convert target to 0/1.
+# If already numeric, preserve 0/1. Otherwise encode the two labels.
+if pd.api.types.is_numeric_dtype(y_raw):
+    unique_target_values = sorted(pd.Series(y_raw).dropna().unique())
+    if len(unique_target_values) != 2:
+        raise ValueError(f"Expected a binary target, found: {unique_target_values}")
+    if set(unique_target_values) == {0, 1}:
+        y = y_raw.astype(int)
+    else:
+        y = pd.Series(LabelEncoder().fit_transform(y_raw), index=y_raw.index)
+else:
+    if y_raw.nunique() != 2:
+        raise ValueError("This notebook expects a binary classification target.")
+    y = pd.Series(LabelEncoder().fit_transform(y_raw), index=y_raw.index)
+
+# Split first, so preprocessing is fitted only on training features
+X_train_raw, X_temp_raw, y_train, y_temp = train_test_split(
+    X, y, test_size=0.30, random_state=42, stratify=y
+)
+X_val_raw, X_test_raw, y_val, y_test = train_test_split(
+    X_temp_raw, y_temp, test_size=0.50, random_state=42, stratify=y_temp
+)
+
+# Identify column types from the training split
+numeric_columns = X_train_raw.select_dtypes(include=np.number).columns.tolist()
+categorical_columns = [c for c in X_train_raw.columns if c not in numeric_columns]
+
+# Fit imputation values on training data only
+numeric_medians = X_train_raw[numeric_columns].median()
+categorical_modes = {}
+for col in categorical_columns:
+    modes = X_train_raw[col].mode(dropna=True)
+    categorical_modes[col] = modes.iloc[0] if not modes.empty else "Unknown"
+
+def transform_features(frame):
+    frame = frame.copy()
+    for col in numeric_columns:
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+        frame[col] = frame[col].fillna(numeric_medians[col])
+    for col in categorical_columns:
+        frame[col] = frame[col].fillna(categorical_modes[col]).astype(str)
+    return pd.get_dummies(frame, columns=categorical_columns, dtype=int)
+
+X_train = transform_features(X_train_raw)
+X_val = transform_features(X_val_raw)
+X_test = transform_features(X_test_raw)
+
+# Align validation/test columns to the training feature columns
+X_val = X_val.reindex(columns=X_train.columns, fill_value=0)
+X_test = X_test.reindex(columns=X_train.columns, fill_value=0)
+
+print("Training:", X_train.shape)
+print("Validation:", X_val.shape)
+print("Test:", X_test.shape)
+print("Target classes:", sorted(y.unique()))
+os.makedirs("data", exist_ok=True)
+
+train_csv = pd.concat(
+    [y_train.reset_index(drop=True).rename("label"),
+     X_train.reset_index(drop=True)],
+    axis=1
+)
+validation_csv = pd.concat(
+    [y_val.reset_index(drop=True).rename("label"),
+     X_val.reset_index(drop=True)],
+    axis=1
+)
+test_csv = pd.concat(
+    [y_test.reset_index(drop=True).rename("label"),
+     X_test.reset_index(drop=True)],
+    axis=1
+)
+
+train_file = "data/train.csv"
+validation_file = "data/validation.csv"
+test_file = "data/test.csv"
+
+train_csv.to_csv(train_file, index=False, header=False)
+validation_csv.to_csv(validation_file, index=False, header=False)
+test_csv.to_csv(test_file, index=False, header=False)
+
+print("CSV files created:")
+print(train_file, os.path.getsize(train_file), "bytes")
+print(validation_file, os.path.getsize(validation_file), "bytes")
+print(test_file, os.path.getsize(test_file), "bytes")
+train_s3_uri = session.upload_data(
+    path=train_file, bucket=bucket, key_prefix=f"{prefix}/train"
+)
+validation_s3_uri = session.upload_data(
+    path=validation_file, bucket=bucket, key_prefix=f"{prefix}/validation"
+)
+test_s3_uri = session.upload_data(
+    path=test_file, bucket=bucket, key_prefix=f"{prefix}/test"
+)
+
+print("Training data:", train_s3_uri)
+print("Validation data:", validation_s3_uri)
+print("Test data:", test_s3_uri)
+xgboost_image = image_uris.retrieve(
+    framework="xgboost",
+    region=aws_region,
+    version="1.7-1"
+)
+
+print("XGBoost image URI:", xgboost_image)
+estimator = Estimator(
+    image_uri=xgboost_image,
+    role=role,
+    instance_count=1,
+    instance_type="ml.m5.large",
+    volume_size=5,
+    max_run=3600,
+    output_path=f"s3://{bucket}/{prefix}/model-artifacts",
+    sagemaker_session=session
+)
+
+# Fixed parameters shared by all tuning trials
+estimator.set_hyperparameters(
+    objective="binary:logistic",
+    eval_metric="auc",
+    num_round=100
+)
+
+print("Estimator configured.")
+hyperparameter_ranges = {
+    "max_depth": IntegerParameter(3, 10),
+    "eta": ContinuousParameter(0.01, 0.30),
+    "gamma": ContinuousParameter(0.0, 5.0),
+    "min_child_weight": IntegerParameter(1, 10),
+    "subsample": ContinuousParameter(0.5, 1.0)
+}
+
+print("Hyperparameter ranges:")
+print(hyperparameter_ranges)
+objective_metric_name = "validation:auc"
+
+metric_definitions = [
+    {
+        "Name": "validation:auc",
+        "Regex": r"validation:auc:([0-9\\.]+)"
+    }
+]
+
+tuner = HyperparameterTuner(
+    estimator=estimator,
+    objective_metric_name=objective_metric_name,
+    hyperparameter_ranges=hyperparameter_ranges,
+    metric_definitions=metric_definitions,
+    objective_type="Maximize",
+    max_jobs=8,
+    max_parallel_jobs=2
+)
+
+print("Tuner configured.")
+train_input = TrainingInput(
+    s3_data=train_s3_uri,
+    content_type="text/csv"
+)
+validation_input = TrainingInput(
+    s3_data=validation_s3_uri,
+    content_type="text/csv"
+)
+
+tuner.fit(
+    inputs={
+        "train": train_input,
+        "validation": validation_input
+    },
+    wait=False
+)
+
+print("Tuning job submitted:", tuner.latest_tuning_job.name)
+tuner.wait()
+print("Tuning job completed.")
+results = tuner.analytics().dataframe()
+
+print("Result columns:", results.columns.tolist())
+display(results.head())
+
+best_training_job = tuner.best_training_job()
+print("Best training job:", best_training_job)
+
+best_estimator = tuner.best_estimator()
+print("Best hyperparameters:")
+print(json.dumps(best_estimator.hyperparameters(), indent=2, default=str))
+display_columns = [
+    c for c in [
+        "TrainingJobName",
+        "TrainingJobStatus",
+        "FinalObjectiveValue"
+    ] if c in results.columns
+]
+
+completed_trials = results.copy()
+if "TrainingJobStatus" in completed_trials.columns:
+    completed_trials = completed_trials[
+        completed_trials["TrainingJobStatus"] == "Completed"
+    ]
+
+if "FinalObjectiveValue" in completed_trials.columns:
+    completed_trials["FinalObjectiveValue"] = pd.to_numeric(
+        completed_trials["FinalObjectiveValue"], errors="coerce"
+    )
+    completed_trials = completed_trials.sort_values(
+        "FinalObjectiveValue", ascending=False
+    )
+
+display(completed_trials[display_columns])
+if "FinalObjectiveValue" in completed_trials.columns:
+    plot_data = completed_trials["FinalObjectiveValue"].dropna().reset_index(drop=True)
+
+    plt.figure(figsize=(10, 5))
+    plt.bar(range(1, len(plot_data) + 1), plot_data)
+    plt.xlabel("Completed trial (sorted by validation AUC)")
+    plt.ylabel("Validation AUC")
+    plt.title("SageMaker Hyperparameter Tuning Results")
+    plt.ylim(0, 1)
+    plt.show()
+else:
+    print("FinalObjectiveValue was not available in the results dataframe.")
+import tarfile
+import tempfile
+import xgboost as xgb
+
+best_model_uri = best_estimator.model_data
+print("Best model artifact:", best_model_uri)
+
+# Download and extract the model artifact
+s3 = boto3.client("s3", region_name=aws_region)
+from urllib.parse import urlparse
+
+parsed = urlparse(best_model_uri)
+model_bucket = parsed.netloc
+model_key = parsed.path.lstrip("/")
+
+local_tar = "best-model.tar.gz"
+s3.download_file(model_bucket, model_key, local_tar)
+
+extract_dir = "best_model_extracted"
+os.makedirs(extract_dir, exist_ok=True)
+
+with tarfile.open(local_tar, "r:gz") as tar:
+    tar.extractall(extract_dir)
+
+print("Extracted files:", os.listdir(extract_dir))
+model_candidates = []
+for root, dirs, files in os.walk(extract_dir):
+    for filename in files:
+        if filename == "xgboost-model":
+            model_candidates.append(os.path.join(root, filename))
+
+if not model_candidates:
+    raise FileNotFoundError(
+        "Could not find 'xgboost-model' in the extracted model artifact. "
+        "Inspect the extracted files and adapt the loading code."
+    )
+
+booster = xgb.Booster()
+booster.load_model(model_candidates[0])
+
+dtest = xgb.DMatrix(X_test.to_numpy())
+test_probabilities = booster.predict(dtest)
+test_predictions = (test_probabilities >= 0.5).astype(int)
+
+print("Test ROC AUC:", roc_auc_score(y_test, test_probabilities))
+print("Test accuracy:", accuracy_score(y_test, test_predictions))
+print("\\nClassification report:")
+print(classification_report(y_test, test_predictions))
+print("Confusion matrix:")
+print(confusion_matrix(y_test, test_predictions))
+s3_resource = boto3.resource("s3")
+lab_bucket = s3_resource.Bucket(bucket)
+
+objects = list(lab_bucket.objects.filter(Prefix=prefix))
+print(f"Found {len(objects)} objects under s3://{bucket}/{prefix}/")
+for obj in objects[:20]:
+    print(obj.key, obj.size, "bytes")
+
+# To delete ONLY this lab's objects, uncomment after reviewing the list:
+# lab_bucket.objects.filter(Prefix=prefix).delete()
+# print("Lab S3 objects deletion requested.")
