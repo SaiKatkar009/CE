@@ -1,0 +1,132 @@
+!pip install -q sagemaker boto3 pandas numpy scikit-learn
+import boto3
+import sagemaker
+import numpy as np
+import pandas as pd
+
+from sklearn.model_selection import train_test_split
+from sagemaker import image_uris
+from sagemaker.estimator import Estimator
+from sagemaker.inputs import TrainingInput
+# Generate house area values
+area = np.array([
+    500, 700, 900, 1100,
+    1300, 1500, 1700, 1900,
+    2100, 2300, 2500, 2700,
+    2900, 3100, 3300, 3500,
+    3700, 3900, 4100, 4300
+])
+
+# House price in lakhs
+price = (area * 0.05) + 5
+
+# Create DataFrame
+df = pd.DataFrame({
+    "Area": area,
+    "Price": price
+})
+
+print(df.head())
+train_df, val_df = train_test_split(
+    df,
+    test_size=0.2,
+    random_state=42
+)
+
+print("Training records:", len(train_df))
+print("Validation records:", len(val_df))
+import os
+
+os.makedirs("data", exist_ok=True)
+
+# Put target variable first
+train_data = train_df[["Price", "Area"]]
+val_data = val_df[["Price", "Area"]]
+
+# Save CSV without headers or index
+train_data.to_csv(
+    "data/train.csv",
+    header=False,
+    index=False
+)
+
+val_data.to_csv(
+    "data/validation.csv",
+    header=False,
+    index=False
+)
+session = sagemaker.Session()
+
+role = sagemaker.get_execution_role()
+
+bucket = "mrudula-firstbucket"
+
+prefix = "linear-regression"
+
+region = boto3.Session().region_name
+
+print("Execution Role:", role)
+print("Region:", region)
+train_s3 = session.upload_data(
+    "data/train.csv",
+    bucket=bucket,
+    key_prefix=f"{prefix}/train"
+)
+
+validation_s3 = session.upload_data(
+    "data/validation.csv",
+    bucket=bucket,
+    key_prefix=f"{prefix}/validation"
+)
+
+print("Training S3:", train_s3)
+print("Validation S3:", validation_s3)
+container = image_uris.retrieve(
+    framework="linear-learner",
+    region=region
+)
+
+print(container)
+estimator = Estimator(
+    image_uri=container,
+    role=role,
+    instance_count=1,
+    instance_type="ml.m5.large",
+    output_path=f"s3://{bucket}/{prefix}/output",
+    sagemaker_session=session
+)
+estimator.set_hyperparameters(
+    predictor_type="regressor",
+    feature_dim=1,
+    mini_batch_size=4,
+    epochs=20,
+    loss="squared_loss"
+)
+train_input = TrainingInput(
+    s3_data=train_s3,
+    content_type="text/csv"
+)
+
+validation_input = TrainingInput(
+    s3_data=validation_s3,
+    content_type="text/csv"
+)
+estimator.fit({
+    "train": train_input,
+    "validation": validation_input
+})
+predictor = estimator.deploy(
+    initial_instance_count=1,
+    instance_type="ml.m5.large",
+    endpoint_name="linear-regression-end"
+)
+from sagemaker.serializers import CSVSerializer
+from sagemaker.deserializers import JSONDeserializer
+
+predictor.serializer = CSVSerializer()
+predictor.deserializer = JSONDeserializer()
+
+# Predict price for a 2000 sq. ft. house
+result = predictor.predict("2000")
+
+print(result)
