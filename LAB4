@@ -15,7 +15,7 @@ from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 print("Libraries imported successfully.")
-BUCKET_NAME = "YOUR-BUCKET-NAME"
+BUCKET_NAME = "mrudula-firstbucket"
 INPUT_KEY = "raw/customer_data.csv"
 OUTPUT_PREFIX = "processed/customer-churn/"
 
@@ -24,11 +24,42 @@ OUTPUT_PREFIX = "processed/customer-churn/"
 # a dataset that does not yet have a target column.
 TARGET_COLUMN = "Churn"
 
-if BUCKET_NAME == "YOUR-BUCKET-NAME":
-    raise ValueError("Update BUCKET_NAME before running this cell.")
+#if BUCKET_NAME == "mrudula-firstbucket":
+    #raise ValueError("Update BUCKET_NAME before running this cell.")
 
 s3 = boto3.client("s3")
 print("S3 client created. It will use the notebook's IAM execution role.")
+np.random.seed(42)
+
+n = 200
+
+df_sample = pd.DataFrame({
+    "CustomerID": range(1, n + 1),
+    "Gender": np.random.choice(["Male", "Female"], n),
+    "Tenure": np.random.randint(1, 73, n),
+    "MonthlyCharges": np.random.randint(20, 120, n),
+    "Contract": np.random.choice(
+        ["Month-to-month", "One year", "Two year"], n
+    ),
+    "InternetService": np.random.choice(
+        ["DSL", "Fiber optic", "No"], n
+    ),
+    "PaymentMethod": np.random.choice(
+        ["Electronic check", "Credit card", "Bank transfer"], n
+    ),
+    "Churn": np.random.choice(["Yes", "No"], n)
+})
+
+csv_buffer = io.StringIO()
+df_sample.to_csv(csv_buffer, index=False)
+
+s3.put_object(
+    Bucket=BUCKET_NAME,
+    Key=INPUT_KEY,
+    Body=csv_buffer.getvalue()
+)
+
+print("Sample dataset uploaded successfully!")
 response = s3.get_object(Bucket=BUCKET_NAME, Key=INPUT_KEY)
 df = pd.read_csv(response["Body"])
 
