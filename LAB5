@@ -1,3 +1,4 @@
+%pip install matplotlib
 import os
 import json
 import time
@@ -30,17 +31,34 @@ print("SageMaker SDK version:", sagemaker.__version__)
 session = sagemaker.Session()
 aws_region = boto3.Session().region_name
 role = sagemaker.get_execution_role()
-bucket = session.default_bucket()
+#bucket = session.default_bucket()
+bucket = "mrudula-firstbucket"
 
 prefix = "hyperparameter-tuning/churn-classification"
 
 print("AWS Region:", aws_region)
 print("Execution role:", role)
 print("S3 bucket:", bucket)
-DATA_PATH = "churn.csv"
+#DATA_PATH = "churn.csv"
+#TARGET_COLUMN = "Churn"
+
+#df = pd.read_csv(DATA_PATH)
+DATA_PATH = "raw/customer_data.csv"
 TARGET_COLUMN = "Churn"
 
-df = pd.read_csv(DATA_PATH)
+s3 = boto3.client("s3")
+
+s3.download_file(
+    bucket,
+    DATA_PATH,
+    "churn.csv"
+)
+
+df = pd.read_csv("churn.csv")
+
+print("Dataset loaded successfully!")
+print("Dataset shape:", df.shape)
+display(df.head())
 
 print("Dataset shape:", df.shape)
 display(df.head())
