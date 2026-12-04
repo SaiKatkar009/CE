@@ -1,0 +1,225 @@
+# Optional: uncomment if a required package is not installed
+# %pip install -q pandas numpy scikit-learn boto3 joblib
+
+import io
+import json
+import boto3
+import joblib
+import numpy as np
+import pandas as pd
+
+from sklearn.model_selection import train_test_split
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+print("Libraries imported successfully.")
+BUCKET_NAME = "YOUR-BUCKET-NAME"
+INPUT_KEY = "raw/customer_data.csv"
+OUTPUT_PREFIX = "processed/customer-churn/"
+
+# Example target column for a churn dataset.
+# Change this to your target column, or set it to None for preprocessing
+# a dataset that does not yet have a target column.
+TARGET_COLUMN = "Churn"
+
+if BUCKET_NAME == "YOUR-BUCKET-NAME":
+    raise ValueError("Update BUCKET_NAME before running this cell.")
+
+s3 = boto3.client("s3")
+print("S3 client created. It will use the notebook's IAM execution role.")
+response = s3.get_object(Bucket=BUCKET_NAME, Key=INPUT_KEY)
+df = pd.read_csv(response["Body"])
+
+print("Dataset loaded successfully.")
+print("Rows and columns:", df.shape)
+display(df.head())
+print("Dataset shape:", df.shape)
+
+print("\nColumn data types:")
+display(df.dtypes.to_frame("data_type"))
+
+print("\nDataset information:")
+df.info()
+
+print("\nMissing values by column:")
+display(df.isna().sum().to_frame("missing_count"))
+
+print("\nDuplicate rows:", df.duplicated().sum())
+
+print("\nSummary statistics:")
+display(df.describe(include="all").T)
+df_clean = df.copy()
+
+# Remove fully duplicated records
+before = len(df_clean)
+df_clean = df_clean.drop_duplicates()
+print(f"Removed {before - len(df_clean)} duplicate rows.")
+
+# Trim whitespace in text columns and turn empty strings into NaN
+text_columns = df_clean.select_dtypes(include=["object", "string"]).columns
+for column in text_columns:
+    df_clean[column] = df_clean[column].astype("string").str.strip()
+    df_clean[column] = df_clean[column].replace("", pd.NA)
+
+print("Cleaning completed.")
+print("Remaining rows and columns:", df_clean.shape)
+display(df_clean.head())
+if TARGET_COLUMN is not None and TARGET_COLUMN in df_clean.columns:
+    # Rows without a target cannot be used for supervised training.
+    model_df = df_clean.dropna(subset=[TARGET_COLUMN]).copy()
+    X = model_df.drop(columns=[TARGET_COLUMN])
+    y = model_df[TARGET_COLUMN]
+    HAS_TARGET = True
+    print(f"Target column: {TARGET_COLUMN}")
+else:
+    X = df_clean.copy()
+    y = None
+    HAS_TARGET = False
+    print("No target column selected/found. Preprocessing all columns as features.")
+
+# Optional: remove identifier columns from X if appropriate for your dataset.
+# Example:
+# X = X.drop(columns=["CustomerID"], errors="ignore")
+
+print("Feature matrix shape:", X.shape)
+if HAS_TARGET:
+    print("Target shape:", y.shape)
+    display(y.value_counts(dropna=False).to_frame("count"))
+if HAS_TARGET:
+    # Use stratification for classification when each class has at least 2 rows.
+    class_counts = y.value_counts()
+    stratify_values = y if len(class_counts) > 1 and class_counts.min() >= 2 else None
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X,
+        y,
+        test_size=0.20,
+        random_state=42,
+        stratify=stratify_values
+    )
+    print("Training feature shape:", X_train.shape)
+    print("Testing feature shape:", X_test.shape)
+else:
+    X_train = X.copy()
+    X_test = None
+    y_train = None
+    y_test = None
+    print("No target available; skipping train/test split.")
+numeric_features = X_train.select_dtypes(include=["number"]).columns.tolist()
+categorical_features = X_train.select_dtypes(
+    include=["object", "string", "category", "bool"]
+).columns.tolist()
+
+print("Numerical features:", numeric_features)
+print("Categorical features:", categorical_features)
+
+numeric_pipeline = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="median")),
+    ("scaler", StandardScaler())
+])
+
+categorical_pipeline = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="most_frequent")),
+    ("encoder", OneHotEncoder(handle_unknown="ignore"))
+])
+
+transformers = []
+if numeric_features:
+    transformers.append(("numeric", numeric_pipeline, numeric_features))
+if categorical_features:
+    transformers.append(("categorical", categorical_pipeline, categorical_features))
+
+if not transformers:
+    raise ValueError("No supported numerical or categorical feature columns were found.")
+
+preprocessor = ColumnTransformer(
+    transformers=transformers,
+    remainder="drop"
+)
+
+print("Preprocessing pipeline configured.")
+X_train_processed = preprocessor.fit_transform(X_train)
+
+if X_test is not None:
+    X_test_processed = preprocessor.transform(X_test)
+else:
+    X_test_processed = None
+
+print("Processed training shape:", X_train_processed.shape)
+if X_test_processed is not None:
+    print("Processed testing shape:", X_test_processed.shape)
+def add_example_features(dataframe):
+    result = dataframe.copy()
+
+    if {"Tenure", "MonthlyCharges"}.issubset(result.columns):
+        result["EstimatedTotalCharges"] = (
+            pd.to_numeric(result["Tenure"], errors="coerce")
+            * pd.to_numeric(result["MonthlyCharges"], errors="coerce")
+        )
+
+    if "Tenure" in result.columns:
+        tenure = pd.to_numeric(result["Tenure"], errors="coerce")
+        result["TenureCategory"] = pd.cut(
+            tenure,
+            bins=[-np.inf, 12, 36, np.inf],
+            labels=["New", "Regular", "Loyal"]
+        )
+
+    return result
+
+# Demonstration on the cleaned feature table.
+X_engineered = add_example_features(X)
+display(X_engineered.head())
+
+print("Feature engineering completed where applicable.")
+# Save the cleaned and engineered intermediate dataset as CSV
+csv_buffer = io.StringIO()
+X_engineered.to_csv(csv_buffer, index=False)
+
+intermediate_key = OUTPUT_PREFIX + "cleaned_engineered_features.csv"
+s3.put_object(
+    Bucket=BUCKET_NAME,
+    Key=intermediate_key,
+    Body=csv_buffer.getvalue().encode("utf-8"),
+    ContentType="text/csv"
+)
+print(f"Uploaded: s3://{BUCKET_NAME}/{intermediate_key}")
+
+# Save the fitted preprocessing pipeline for reuse, if it has been fitted.
+# This cell assumes Section 9 was run successfully.
+pipeline_buffer = io.BytesIO()
+joblib.dump(preprocessor, pipeline_buffer)
+pipeline_buffer.seek(0)
+
+pipeline_key = OUTPUT_PREFIX + "preprocessor.joblib"
+s3.put_object(
+    Bucket=BUCKET_NAME,
+    Key=pipeline_key,
+    Body=pipeline_buffer.getvalue(),
+    ContentType="application/octet-stream"
+)
+print(f"Uploaded: s3://{BUCKET_NAME}/{pipeline_key}")
+result = s3.list_objects_v2(
+    Bucket=BUCKET_NAME,
+    Prefix=OUTPUT_PREFIX
+)
+
+objects = result.get("Contents", [])
+if objects:
+    for item in objects:
+        print(item["Key"], "-", item["Size"], "bytes")
+else:
+    print("No objects found. Check the output prefix and S3 permissions.")
+print("Cleaned dataset shape:", X_engineered.shape)
+print("Duplicate rows in engineered data:", X_engineered.duplicated().sum())
+
+print("\nMissing values by column:")
+display(X_engineered.isna().sum().to_frame("missing_count"))
+
+print("\nTraining matrix shape:", X_train_processed.shape)
+if X_test_processed is not None:
+    print("Testing matrix shape:", X_test_processed.shape)
+
+print("\nPreprocessing workflow completed.")
